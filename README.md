@@ -11,13 +11,12 @@
 
 ## 🌟 核心特色与技术优势
 
-- 🧠 **智能送中检测**：运行即自动调用 Google 搜索底层与 YouTube 官方区域接口探测，未送中自动提示免装，拒绝盲目折腾。
-- 🎯 **全自动动态嗅探**：采用 Dnsmasq + Ipset + Fwmark 策略路由，只要访问指定域名或其任意子域名，自动实时入库并走 WARP 出口。
-- 🛡️ **全球骨干网段兜底**：预置 Google 全球核心 CIDR 骨干网段，即使 DNS 解析发生波动，也能实现零延迟防遗漏。
-- 🌍 **智能避俄防送**：内置智能区域嗅探，自动检测并规避分配到俄罗斯 (RU) 或中国 (CN) 的受限出口，确保分配纯净可用节点。
-- 🔒 **防覆写 DNS 保护**：自动清理并接管 DNS，锁定属性防止系统重启或机房 DHCP 强行覆盖导致失联或断网。
-- ⚡ **零配置小白体验**：系统全局生效，不论您使用 Xray、Sing-box、V2Ray 还是自建协议，各节点**无需修改任何路由规则**，即装即用。
-- 🧹 **一键彻底清零卸载**：提供无残留卸载功能，循环清理所有策略路由、网卡、防火墙表及守护服务，秒级恢复纯净原生系统。
+- 🧠 **双栈送中与 AI 探测**：运行即自动检测 IPv4 + IPv6 双栈 Google 底层、YouTube 区域接口与 Gemini 可用性，未送中提示免装。
+- 🔒 **安全回环与权限加固**：Dnsmasq 严格绑定 `127.0.0.1` / `::1`（杜绝公网 Open DNS Resolver 放大风险），WireGuard 私钥与凭证强制 `0600` 权限，安全备份并可无损恢复原生 `systemd-resolved` 与软链接 DNS。
+- 🌐 **RFC 8200 合规双栈防泄漏**：采用 `MTU=1280`、独立策略路由表 `51888` 与 WireGuard `FwMark 51889` 防环隔离；若宿主机缺少 `ip6table_nat` 模块，自动阻断目标 IPv6 迫使回落 IPv4 走 WARP，杜绝原生 IPv6 泄漏。
+- 🎯 **动态嗅探与代理核心兼容**：采用 Dnsmasq + Ipset + Fwmark 策略路由，配合 `xt_owner` 安全透明接管本机直连 53 端口请求；支持 `full`（含视频流）与 `lite`（仅控制面与 AI）分级分流。
+- 🌍 **原子换新与受限区规避**：注册并校验新凭证成功后再注销旧设备（遇到 Cloudflare 429 限流不毁现有隧道），自动规避 `CN / RU / HK / MO / BY / IR` 等受限出口。
+- ⚡ **原生代理出站导出**：支持一键导出 `sing-box` / `Xray-core` 原生 `wireguard` 出站 JSON 片段，高阶用户可实现零内核侵入分流。
 
 ---
 
@@ -29,12 +28,16 @@
 bash <(curl -sL https://raw.githubusercontent.com/vps8899/warp-google-unlock/main/warp-google.sh)
 ```
 
-> **提示**：脚本自带交互式控制台，支持：
-> 1. `智能运行`（自动清理旧版 + 精准检测送中 + 智能安装）
-> 2. `强制安装 / 修复`
-> 3. `测试当前解锁与归属状态`
-> 4. `彻底卸载恢复原生网络`
-> 5. `智能刷新 WARP 出口 IP`（自动避开受限地区，刷美区）
+> **提示**：脚本自带交互式控制台及非交互式 CLI 参数，支持：
+> 1. `智能运行`（双栈检测送中 + 自动安装）
+> 2. `强制安装 / 修复`（`full` 全量模式）
+> 3. `测试当前解锁与归属状态`（真实链路端到端验证）
+> 4. `彻底卸载恢复原生网络与 DNS`
+> 5. `智能刷新 WARP 出口 IP`（原子换新，规避 CN/RU/HK 等受限区）
+> 6. `强制安装轻量模式`（`lite` 仅控制面与 AI，YouTube 视频流走原生）
+> 7. `导出 sing-box / Xray 原生 WireGuard 出站配置`
+>
+> **CLI 非交互用法**：`bash warp-google.sh --install [--mode full|lite]`、`--force`、`--check`、`--refresh`、`--export-proxy`、`--uninstall`、`--help`
 
 ---
 
@@ -48,8 +51,8 @@ bash <(curl -sL https://raw.githubusercontent.com/vps8899/warp-google-unlock/mai
 | **Google 学术** | 谷歌文献检索、引用文献库 | 由 `google.com` / `google.com.hk` 全自动泛解析完美覆盖 |
 | **Google Play 商店生态** | 商店主页、应用与游戏安装包下载 CDN、图标图片资源、Android 底层组件 | `android.com`<br>`googleplay.com`<br>`gvt1.com` *(核心APK下载CDN)*<br>`gvt2.com`<br>`gvt3.com`<br>`ggpht.com` *(高清图标截图)*<br>`app-measurement.com` |
 | **YouTube 影音全系列** | 官网主页、短链接、视频与音频流切片 CDN、缩略图服务器（解决送中与后台播放限制） | `youtube.com`<br>`youtu.be`<br>`yt.be`<br>`googlevideo.com` *(核心视频流服务器)*<br>`ytimg.com` |
-| **Google AI 矩阵** | Gemini AI 对话、开发者模型平台、DeepMind、笔记本等全新 AI 工具 | `gemini.google.com`<br>`antigravity.google`<br>`aistudio.google.com`<br>`bard.google.com`<br>`notebooklm.google`<br>`generativeai.google`<br>`deepmind.com`<br>`deepmind.google` |
-| **AI 对话全家桶** | ChatGPT、Claude 官网与登录认证、API 数据传输、图片文件交互 | `chatgpt.com`<br>`openai.com`<br>`oaistatic.com`<br>`oaiusercontent.com`<br>`auth0.openai.com`<br>`claude.ai`<br>`anthropic.com` |
+| **Google AI 矩阵** | Gemini AI 对话、开发者模型平台、DeepMind、Labs、Jules、NotebookLM 等 AI 工具 | `gemini.google.com`<br>`antigravity.google`<br>`aistudio.google.com`<br>`makersuite.google.com`<br>`bard.google.com`<br>`notebooklm.google`<br>`notebooklm.google.com`<br>`generativeai.google`<br>`labs.google`<br>`ai.google`<br>`ai.google.dev`<br>`jules.google`<br>`deepmind.com`<br>`deepmind.google` |
+| **AI 对话全家桶** | ChatGPT、Sora、语音 WebRTC 与 Claude 官网与认证 | `chatgpt.com`<br>`openai.com`<br>`oaistatic.com`<br>`oaiusercontent.com`<br>`auth0.openai.com`<br>`sora.com`<br>`livekit.cloud`<br>`claude.ai`<br>`claude.com`<br>`anthropic.com` |
 
 ---
 
@@ -59,7 +62,7 @@ bash <(curl -sL https://raw.githubusercontent.com/vps8899/warp-google-unlock/mai
 
 ### 1. 验证防火墙分流命中（实时计数）
 ```bash
-iptables -t mangle -L OUTPUT -v -n | grep warp_unlock
+iptables -t mangle -L WARP_UNLOCK -v -n
 ```
 - **解读**：输出前两列为 `pkts`（命中包数）和 `bytes`（流量大小）。当您访问 Google 或 AI 时，该数字持续递增，证明流量被精准捕获并引流。
 
@@ -83,4 +86,4 @@ curl -4 -s ip.sb
 - 部分机房 IP 若曾被分配到俄罗斯或受限节点可能触发验证。直接在脚本菜单中选择选项 **`[5] 智能刷新 WARP 出口 IP`**，脚本将自动轮换直至锁定干净可用的非受限出口。
 
 ### Q: 卸载后系统是否会残留垃圾规则？
-- 不会。在脚本菜单中选择选项 **`[4] 彻底卸载恢复原生网络`**，脚本将循环清理所有 mangle / nat / filter 表规则、注销路由表 51820、销毁 ipset 集合并恢复官方标准 DNS。
+- 不会。在脚本菜单中选择选项 **`[4] 彻底卸载恢复原生网络与 DNS`**（或执行 `--uninstall`），脚本将安全清理自定义 `WARP_UNLOCK` / `WARP_DNS_OUT` 防火墙链、注销独立路由表 `51888`（不影响其他 `wg0` 隧道）、销毁 `ipset` 集合，并无损恢复原生 `systemd-resolved` 与 `/etc/resolv.conf` 软链接。
