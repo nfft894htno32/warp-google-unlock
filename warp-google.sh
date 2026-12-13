@@ -1035,23 +1035,32 @@ WG_UP_ERR=$(wg-quick up "$WARP_IFACE" 2>&1) || {
 PEER_KEY=$(wg show "$WARP_IFACE" peers 2>/dev/null | head -n 1)
 CUR_EP=$(sed -n 's/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*//p' /etc/wireguard/warp0.conf 2>/dev/null | head -n 1)
 HANDSHAKE_OK=0
-curl -4 -s --interface "$WARP_IFACE" --max-time 2 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1 || true
-for _s in $(seq 1 5); do
-    RX=$(wg show "$WARP_IFACE" transfer 2>/dev/null | awk '{print $2}')
-    if [[ "$RX" =~ ^[0-9]+$ ]] && [ "$RX" -gt 0 ]; then
-        HANDSHAKE_OK=1
-        break
-    fi
-    sleep 1
-done
+if curl -4 -s --interface "$WARP_IFACE" --max-time 2 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | grep -q "^warp="; then
+    HANDSHAKE_OK=1
+else
+    for _s in $(seq 1 3); do
+        RX=$(wg show "$WARP_IFACE" transfer 2>/dev/null | awk '{print $2}')
+        if [[ "$RX" =~ ^[0-9]+$ ]] && [ "$RX" -gt 0 ]; then
+            HANDSHAKE_OK=1
+            break
+        fi
+        sleep 1
+    done
+fi
 
-# 若当前接入点未握手，使用配置内真实 Peer 公钥遍历全部 6 个候选接入点
+# 若当前接入点未握手，先移除并重建 Peer 以重置内核 5s REKEY_TIMEOUT 限频，再快速轮切候选接入点
 if [ "$HANDSHAKE_OK" -eq 0 ] && [ -n "$PEER_KEY" ]; then
     for ep in "162.159.192.1:2408" "162.159.193.10:2408" "162.159.192.1:500" "162.159.193.10:500" "188.114.96.1:2408" "188.114.97.1:2408"; do
         [ "$ep" = "$CUR_EP" ] && continue
-        wg set "$WARP_IFACE" peer "$PEER_KEY" endpoint "$ep" 2>/dev/null || true
-        curl -4 -s --interface "$WARP_IFACE" --max-time 2 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1 || true
-        for _s in $(seq 1 4); do
+        wg set "$WARP_IFACE" peer "$PEER_KEY" remove 2>/dev/null || true
+        wg set "$WARP_IFACE" peer "$PEER_KEY" endpoint "$ep" allowed-ips 0.0.0.0/0,::/0 persistent-keepalive 10 2>/dev/null || true
+        if curl -4 -s --interface "$WARP_IFACE" --max-time 2 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | grep -q "^warp="; then
+            sed -i "s|Endpoint = .*|Endpoint = $ep|" /etc/wireguard/warp0.conf
+            chmod 600 /etc/wireguard/warp0.conf 2>/dev/null || true
+            HANDSHAKE_OK=1
+            break
+        fi
+        for _s in $(seq 1 2); do
             RX=$(wg show "$WARP_IFACE" transfer 2>/dev/null | awk '{print $2}')
             if [[ "$RX" =~ ^[0-9]+$ ]] && [ "$RX" -gt 0 ]; then
                 sed -i "s|Endpoint = .*|Endpoint = $ep|" /etc/wireguard/warp0.conf
@@ -1089,6 +1098,10 @@ iptables -t mangle -A "$WARP_MANGLE_CHAIN" -d 10.0.0.0/8 -j RETURN
 iptables -t mangle -A "$WARP_MANGLE_CHAIN" -d 172.16.0.0/12 -j RETURN
 iptables -t mangle -A "$WARP_MANGLE_CHAIN" -d 192.168.0.0/16 -j RETURN
 iptables -t mangle -A "$WARP_MANGLE_CHAIN" -d 169.254.0.0/16 -j RETURN
+iptables -t mangle -A "$WARP_MANGLE_CHAIN" -d 8.8.8.8/32 -j RETURN
+iptables -t mangle -A "$WARP_MANGLE_CHAIN" -d 8.8.4.4/32 -j RETURN
+iptables -t mangle -A "$WARP_MANGLE_CHAIN" -d 1.1.1.1/32 -j RETURN
+iptables -t mangle -A "$WARP_MANGLE_CHAIN" -d 1.0.0.1/32 -j RETURN
 iptables -t mangle -A "$WARP_MANGLE_CHAIN" -m mark --mark "$WARP_WG_MARK" -j RETURN
 iptables -t mangle -A "$WARP_MANGLE_CHAIN" -p udp --dport 2408 -j RETURN
 iptables -t mangle -A "$WARP_MANGLE_CHAIN" -p udp --dport 500 -j RETURN
@@ -1127,6 +1140,10 @@ if command -v ip6tables &>/dev/null; then
         ip6tables -t mangle -A "$WARP_MANGLE_CHAIN" -d ::1/128 -j RETURN
         ip6tables -t mangle -A "$WARP_MANGLE_CHAIN" -d fc00::/7 -j RETURN
         ip6tables -t mangle -A "$WARP_MANGLE_CHAIN" -d fe80::/10 -j RETURN
+        ip6tables -t mangle -A "$WARP_MANGLE_CHAIN" -d 2001:4860:4860::8888/128 -j RETURN
+        ip6tables -t mangle -A "$WARP_MANGLE_CHAIN" -d 2001:4860:4860::8844/128 -j RETURN
+        ip6tables -t mangle -A "$WARP_MANGLE_CHAIN" -d 2606:4700:4700::1111/128 -j RETURN
+        ip6tables -t mangle -A "$WARP_MANGLE_CHAIN" -d 2606:4700:4700::1001/128 -j RETURN
         ip6tables -t mangle -A "$WARP_MANGLE_CHAIN" -m mark --mark "$WARP_WG_MARK" -j RETURN
         ip6tables -t mangle -A "$WARP_MANGLE_CHAIN" -p udp --dport 2408 -j RETURN
         ip6tables -t mangle -A "$WARP_MANGLE_CHAIN" -p udp --dport 500 -j RETURN
@@ -1270,7 +1287,8 @@ CUR_EP=$(sed -n 's/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*//p' /etc/wireg
 if [ -n "$PEER_KEY" ]; then
     for ep in "162.159.192.1:2408" "162.159.193.10:2408" "162.159.192.1:500" "162.159.193.10:500" "188.114.96.1:2408" "188.114.97.1:2408"; do
         [ "$ep" = "$CUR_EP" ] && continue
-        wg set "$WARP_IFACE" peer "$PEER_KEY" endpoint "$ep" 2>/dev/null || true
+        wg set "$WARP_IFACE" peer "$PEER_KEY" remove 2>/dev/null || true
+        wg set "$WARP_IFACE" peer "$PEER_KEY" endpoint "$ep" allowed-ips 0.0.0.0/0,::/0 persistent-keepalive 10 2>/dev/null || true
         if probe_warp; then
             sed -i "s|Endpoint = .*|Endpoint = $ep|" /etc/wireguard/warp0.conf
             chmod 600 /etc/wireguard/warp0.conf 2>/dev/null || true
@@ -1326,11 +1344,21 @@ refresh_warp_ip() {
         [ -n "$OLD_IP" ] && echo -e "当前旧出口 IP: ${YELLOW}${OLD_IP}${NC}"
     fi
 
-    # 随机选择备用接入点提高换 IP 成功率
-    local ep_idx=$(( RANDOM % ${#WARP_ENDPOINTS[@]} ))
-    local TARGET_EP="${WARP_ENDPOINTS[$ep_idx]}"
+    # 优先沿用或轮换已验证的 2408 黄金接入点，避免盲抽易被阻断的 500 端口导致假死
+    local CUR_EP="" TARGET_EP=""
+    [ -f /etc/wireguard/warp0.conf ] && CUR_EP=$(sed -n 's/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*//p' /etc/wireguard/warp0.conf 2>/dev/null | head -n 1)
+    if [ "$CUR_EP" = "162.159.192.1:2408" ]; then
+        TARGET_EP="162.159.193.10:2408"
+    elif [ "$CUR_EP" = "162.159.193.10:2408" ]; then
+        TARGET_EP="162.159.192.1:2408"
+    elif [ -n "$CUR_EP" ]; then
+        TARGET_EP="$CUR_EP"
+    else
+        TARGET_EP="${WARP_ENDPOINTS[0]}"
+    fi
 
     # 步骤 1: 先向 Cloudflare 注册并激活全新设备（失败时绝不触碰现有可用配置！）
+    echo -e "${CYAN}正在向 Cloudflare 注册并激活新设备凭证 (Endpoint: ${TARGET_EP})...${NC}"
     register_warp_device "$TARGET_EP"
     local rc=$?
     if [ $rc -ne 0 ]; then
@@ -1357,30 +1385,43 @@ refresh_warp_ip() {
     fi
 
     write_warp_configs
+    sleep 1
 
-    # 步骤 3: 拉起新隧道并刷新路由表
+    # 步骤 3: 拉起新隧道并刷新路由表（打印实时进度，禁止全静默）
+    echo -e "${CYAN}正在重建 WireGuard 隧道并刷新双栈策略路由...${NC}"
     if [ -x /usr/local/bin/warp-route-apply.sh ]; then
-        /usr/local/bin/warp-route-apply.sh >/dev/null 2>&1 || wg-quick up "$WARP_IFACE" >/dev/null 2>&1
+        local APPLY_ERR
+        if ! APPLY_ERR=$(/usr/local/bin/warp-route-apply.sh 2>&1); then
+            echo -e "${YELLOW}[提示] 策略路由重建输出: ${APPLY_ERR}${NC}"
+            wg-quick up "$WARP_IFACE" >/dev/null 2>&1 || true
+        fi
     else
         wg-quick up "$WARP_IFACE" >/dev/null 2>&1
         curl -4 -s --interface "$WARP_IFACE" --max-time 3 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1 || true
     fi
-    sleep 2
 
-    # 步骤 4: 验收新出口 IP 与地区
-    local NEW_TRACE NEW_IP NEW_LOC NEW_GOOGLE_PAGE NEW_GLOC
+    # 步骤 4: 验收新出口 IP 与双栈 Google 地区
+    echo -e "${CYAN}正在验收新隧道双栈出口与 Google 地区定位...${NC}"
+    local NEW_TRACE NEW_IP NEW_LOC NEW_GOOGLE_PAGE NEW_GLOC NEW_GLOC6=""
     NEW_TRACE=$(curl -4 -s --interface "$WARP_IFACE" --max-time 5 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)
     NEW_IP=$(echo "$NEW_TRACE" | grep "^ip=" | cut -d= -f2)
     NEW_LOC=$(echo "$NEW_TRACE" | grep "^loc=" | cut -d= -f2)
-    NEW_GOOGLE_PAGE=$(curl -4 -sL --interface "$WARP_IFACE" --max-time 6 -H "Accept-Language: en-US,en" https://www.google.com 2>/dev/null)
+    NEW_GOOGLE_PAGE=$(curl -4 -sL --interface "$WARP_IFACE" --max-time 5 -H "Accept-Language: en-US,en" https://www.google.com 2>/dev/null)
     NEW_GLOC=$(parse_google_geo "$NEW_GOOGLE_PAGE")
     [ -z "$NEW_GLOC" ] && NEW_GLOC=$(parse_google_geo_alt "$NEW_GOOGLE_PAGE")
+
+    if ip -6 route show table "$WARP_TABLE" 2>/dev/null | grep -q "dev $WARP_IFACE"; then
+        local NEW_GOOGLE_PAGE6
+        NEW_GOOGLE_PAGE6=$(curl -6 -sL --interface "$WARP_IFACE" --max-time 5 -H "Accept-Language: en-US,en" https://www.google.com 2>/dev/null)
+        NEW_GLOC6=$(parse_google_geo "$NEW_GOOGLE_PAGE6")
+        [ -z "$NEW_GLOC6" ] && NEW_GLOC6=$(parse_google_geo_alt "$NEW_GOOGLE_PAGE6")
+    fi
 
     echo "--------------------------------------------------------"
     echo -e "刷新前旧出口 IP: ${YELLOW}${OLD_IP:-未知}${NC}"
     echo -e "刷新后新出口 IP: ${GREEN}${NEW_IP:-获取失败}${NC}"
     echo -e "Cloudflare 地区: [${GREEN}${NEW_LOC:-未知}${NC}]"
-    echo -e "Google 真实定位: [${GREEN}${NEW_GLOC:-未知}${NC}]"
+    echo -e "Google 定位 v4/v6: [${GREEN}${NEW_GLOC:-未知}${NC}/${GREEN}${NEW_GLOC6:--}${NC}]"
     echo "--------------------------------------------------------"
 
     if [ -n "$NEW_IP" ] && [ "$NEW_IP" != "$OLD_IP" ]; then
@@ -1416,11 +1457,11 @@ ensure_clean_warp_region() {
     local VPS_CF_LOC=""
     VPS_CF_LOC=$(curl -s -4 $DEFAULT_IFACE_ARG --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep "^loc=" | cut -d= -f2)
 
-    local max_retries=4
+    local max_retries=3
     local retry_count=0
 
     while [ $retry_count -le $max_retries ]; do
-        local TRACE_INFO WARP_IP CF_LOC YT_TEST CUR_REGION GOOGLE_PAGE GOOGLE_LOC
+        local TRACE_INFO WARP_IP CF_LOC YT_TEST CUR_REGION GOOGLE_PAGE GOOGLE_LOC GOOGLE_PAGE6 GOOGLE_LOC6=""
         TRACE_INFO=$(curl -4 -s --interface "$WARP_IFACE" --max-time 6 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)
         WARP_IP=$(echo "$TRACE_INFO" | grep "^ip=" | cut -d= -f2)
         CF_LOC=$(echo "$TRACE_INFO" | grep "^loc=" | cut -d= -f2)
@@ -1431,7 +1472,7 @@ ensure_clean_warp_region() {
             "https://www.youtube.com/premium" 2>/dev/null)
         CUR_REGION=$(parse_yt_region "$YT_TEST")
 
-        GOOGLE_PAGE=$(curl -4 -sL --interface "$WARP_IFACE" --max-time 7 \
+        GOOGLE_PAGE=$(curl -4 -sL --interface "$WARP_IFACE" --max-time 6 \
             -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
             -H "Accept-Language: en-US,en" \
             "https://www.google.com" 2>/dev/null)
@@ -1441,13 +1482,41 @@ ensure_clean_warp_region() {
         local CF_LOC6=""
         if ip -6 route show table "$WARP_TABLE" 2>/dev/null | grep -q "dev $WARP_IFACE"; then
             CF_LOC6=$(curl -6 -s --interface "$WARP_IFACE" --max-time 4 "https://[2606:4700:4700::1111]/cdn-cgi/trace" 2>/dev/null | grep "^loc=" | cut -d= -f2)
+            GOOGLE_PAGE6=$(curl -6 -sL --interface "$WARP_IFACE" --max-time 6 \
+                -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+                -H "Accept-Language: en-US,en" \
+                "https://www.google.com" 2>/dev/null)
+            GOOGLE_LOC6=$(parse_google_geo "$GOOGLE_PAGE6")
+            [ -z "$GOOGLE_LOC6" ] && GOOGLE_LOC6=$(parse_google_geo_alt "$GOOGLE_PAGE6")
         fi
 
-        echo -e "[探测] 出口 IP: ${CYAN}${WARP_IP:-未知}${NC} | CF v4/v6: [${CF_LOC:-未知}/${CF_LOC6:--}] | YT 地区: [${CUR_REGION:-未知}] | Google 定位: [${GOOGLE_LOC:-未知}]"
+        echo -e "[探测] 出口 IP: ${CYAN}${WARP_IP:-未知}${NC} | CF v4/v6: [${CF_LOC:-未知}/${CF_LOC6:--}] | YT: [${CUR_REGION:-未知}] | Google v4/v6: [${GOOGLE_LOC:-未知}/${GOOGLE_LOC6:--}]"
 
         local IS_RESTRICTED=0
-        if [ -z "$WARP_IP" ] || is_restricted_country_code "$CF_LOC" || is_restricted_country_code "$CF_LOC6" || is_restricted_country_code "$CUR_REGION" || is_restricted_country_code "$GOOGLE_LOC"; then
+        local IPV4_GOOGLE_BAD=0
+        local IPV6_GOOGLE_CLEAN=0
+
+        if is_restricted_country_code "$GOOGLE_LOC"; then
+            IPV4_GOOGLE_BAD=1
+        fi
+        if [ -n "$GOOGLE_LOC6" ] && ! is_restricted_country_code "$GOOGLE_LOC6"; then
+            IPV6_GOOGLE_CLEAN=1
+        fi
+
+        if [ -z "$WARP_IP" ] || is_restricted_country_code "$CF_LOC" || is_restricted_country_code "$CF_LOC6" || is_restricted_country_code "$CUR_REGION"; then
             IS_RESTRICTED=1
+        elif [ "$IPV4_GOOGLE_BAD" -eq 1 ] && [ "$IPV6_GOOGLE_CLEAN" -eq 0 ]; then
+            IS_RESTRICTED=1
+        elif [ "$IPV4_GOOGLE_BAD" -eq 1 ] && [ "$IPV6_GOOGLE_CLEAN" -eq 1 ]; then
+            # 亚太/新加坡 WARP 共享 IPv4 常被标 CHN，但每设备独立 /128 IPv6 干净；首次仅快试换一次，仍相同则直接使用干净 IPv6 出口
+            if [ "$retry_count" -eq 0 ]; then
+                echo -e "${YELLOW}[提示] 当前机房共享 IPv4 Google 定位为 [${GOOGLE_LOC}]，但 WARP 独立 IPv6 定位干净 [${GOOGLE_LOC6}]，尝试换号 1 次以检测是否有更优 IPv4...${NC}"
+                IS_RESTRICTED=1
+            else
+                echo -e "${GREEN}✓ 已锁定可用双栈 WARP 出口 (CF: [${CF_LOC}], YT: [${CUR_REGION:-US}], 独立 IPv6 Google 定位: [${GOOGLE_LOC6}])${NC}"
+                echo -e "${CYAN}  说明：该地区免费 WARP 共享 IPv4 (${WARP_IP}) 普遍被 Google 标为 ${GOOGLE_LOC}，双栈环境下将自动优先经由干净的 WARP IPv6 访问 Google！${NC}"
+                return 0
+            fi
         fi
 
         if [ $IS_RESTRICTED -eq 0 ]; then
@@ -1467,11 +1536,15 @@ ensure_clean_warp_region() {
         fi
 
         ((retry_count++))
-        echo -e "${YELLOW}[尝试 $retry_count/$max_retries] 当前出口受限或不可达，等待 3 秒后执行原子换新...${NC}"
-        sleep 3
+        echo -e "${YELLOW}[尝试 $retry_count/$max_retries] 当前出口受限或不可达，等待 1 秒后执行原子换新...${NC}"
+        sleep 1
         refresh_warp_ip
         local rc=$?
         if [ $rc -eq 2 ]; then
+            if [ "$IPV6_GOOGLE_CLEAN" -eq 1 ]; then
+                echo -e "${GREEN}⚠ 触发 API 429 限流，保留当前可用的 WARP IPv6 干净出口 ([${GOOGLE_LOC6}])。${NC}"
+                return 0
+            fi
             echo -e "${YELLOW}⚠ 触发 Cloudflare API 限流，已停止继续刷新以保护账户与当前隧道。${NC}"
             return 1
         fi
@@ -1519,10 +1592,10 @@ test_unlock_status() {
         echo -e "${YELLOW}[警告] dnsmasq 服务未处于 active 状态，动态域名分流可能未生效！${NC}"
     fi
 
-    # 验证 YouTube (full / google 模式验证；lite 模式未接管 YouTube 以防视频流 403)
+    # 验证 YouTube (full / google 模式验证；不强行 -4，走真实双栈 Happy Eyeballs 路径)
     local YT_RES="" YT_CODE="" YT_REG=""
     if [ "$UNLOCK_MODE" != "lite" ]; then
-        YT_RES=$(curl -sSL -4 --max-time 8 -w "\n__HTTP_CODE__:%{http_code}" \
+        YT_RES=$(curl -sSL --max-time 8 -w "\n__HTTP_CODE__:%{http_code}" \
             -H "Accept-Language: en" \
             -b "YSC=BiCUU3-5Gdk; CONSENT=YES+cb.20220301-11-p0.en+FX+700; GPS=1; VISITOR_INFO1_LIVE=4VwPMkB7W5A; PREF=tz=Asia.Shanghai" \
             "https://www.youtube.com/premium" 2>/dev/null)
@@ -1531,9 +1604,9 @@ test_unlock_status() {
         YT_REG=$(parse_yt_region "$YT_RES")
     fi
 
-    # 验证 Google 搜索 (真实链路)
+    # 验证 Google 搜索 (真实双栈链路)
     local GOOGLE_RAW GOOGLE_CODE GOOGLE_BODY GOOGLE_GEO
-    GOOGLE_RAW=$(curl -sSL -4 --max-time 8 -w "\n__HTTP_CODE__:%{http_code}" \
+    GOOGLE_RAW=$(curl -sSL --max-time 8 -w "\n__HTTP_CODE__:%{http_code}" \
         -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
         -H "Accept-Language: en-US,en" \
         "https://www.google.com/ncr" 2>/dev/null)
@@ -1542,9 +1615,9 @@ test_unlock_status() {
     GOOGLE_GEO=$(parse_google_geo "$GOOGLE_BODY")
     [ -z "$GOOGLE_GEO" ] && GOOGLE_GEO=$(parse_google_geo_alt "$GOOGLE_BODY")
 
-    # 验证 Gemini (真实链路, 默认设为失败 0)
+    # 验证 Gemini (真实双栈链路, 默认设为失败 0)
     local GEMINI_RAW GEMINI_CODE GEMINI_BODY GEMINI_OK=0
-    GEMINI_RAW=$(curl -sSL -4 --max-time 8 -w "\n__HTTP_CODE__:%{http_code}" \
+    GEMINI_RAW=$(curl -sSL --max-time 8 -w "\n__HTTP_CODE__:%{http_code}" \
         -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
         -H "Accept-Language: en-US,en" \
         "https://gemini.google.com" 2>/dev/null)
@@ -1559,7 +1632,7 @@ test_unlock_status() {
     # 验证 OpenAI / ChatGPT (full / lite 模式验证；google 模式仅接管谷歌系)
     local CHATGPT_CODE=""
     if [ "$UNLOCK_MODE" != "google" ]; then
-        CHATGPT_CODE=$(curl -s -4 -o /dev/null -w "%{http_code}" -L --max-time 8 \
+        CHATGPT_CODE=$(curl -s -o /dev/null -w "%{http_code}" -L --max-time 8 \
             -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
             "https://chatgpt.com" 2>/dev/null)
     fi
