@@ -10,9 +10,9 @@
 # 3. 隔离防环：采用独立策略路由表 51888 与 WireGuard FwMark 51889，
 #    不冲突既有 wg0 隧道，彻底消除 Cloudflare Anycast 网段路由环路。
 # 4. 代理兼容：基于 xt_owner 安全透明接管本机直连 53 端口 DNS 请求，
-#    支持 --mode full|lite 分流分级，并提供 --export-proxy 原生出站配置导出。
-# 5. 原子换新与真实验收：注册新凭证成功并激活后再注销旧设备；
-#    严格使用 jq 校验 API 响应，端到端真实路径验收，拒绝假阳性报绿。
+#    支持 --mode full|google|lite 三档分流，并提供 --export-proxy 原生出站配置导出。
+# 5. 原子换新与自愈守护：注册新凭证成功并激活后再注销旧设备；
+#    内置 warp-watchdog.timer 定时巡检与 flock 并发锁，防火墙重载或节点抖动自动自愈。
 # =========================================================
 
 RED='\033[0;31m'
@@ -35,7 +35,7 @@ RESOLV_BAK="/etc/resolv.conf.warp.bak"
 RESOLV_SYMLINK_FILE="${STATE_DIR}/resolv.symlink"
 DNSMASQ_CONF_BAK="${STATE_DIR}/dnsmasq.conf.bak"
 
-# 默认分流模式: full (含 googlevideo.com 与 Google 核心 CIDR) | lite (仅控制面与 AI)
+# 默认分流模式: full (谷歌+YouTube+AI) | google (仅谷歌全家桶+YouTube+Google AI) | lite (谷歌+AI，不含YouTube)
 UNLOCK_MODE="full"
 
 # 候选优质 WARP Endpoint 列表
@@ -226,18 +226,20 @@ auto_clean_old_warp() {
 
     # 0. 向 Cloudflare 注销释放当前设备注册
     if [ -f /etc/wireguard/warp-account.conf ]; then
-        local OLD_ID OLD_TOKEN
+        local OLD_ID OLD_TOKEN OLD_API_VER
         OLD_ID=$(awk -F= '/^DEV_ID=/{print $2}' /etc/wireguard/warp-account.conf 2>/dev/null)
         OLD_TOKEN=$(awk -F= '/^TOKEN=/{print $2}' /etc/wireguard/warp-account.conf 2>/dev/null)
+        OLD_API_VER=$(awk -F= '/^API_VER=/{print $2}' /etc/wireguard/warp-account.conf 2>/dev/null)
+        OLD_API_VER="${OLD_API_VER:-v0a2158}"
         if [ -n "$OLD_ID" ] && [ -n "$OLD_TOKEN" ]; then
             curl -4 -s -m 3 -X DELETE -H "Authorization: Bearer $OLD_TOKEN" \
-                "https://api.cloudflareclient.com/v0a2158/reg/$OLD_ID" >/dev/null 2>&1 || true
+                "https://api.cloudflareclient.com/${OLD_API_VER}/reg/$OLD_ID" >/dev/null 2>&1 || true
         fi
     fi
 
-    # 1. 停止并禁用 warp-unlock 服务与 dnsmasq
-    systemctl stop warp-unlock.service 2>/dev/null || true
-    systemctl disable warp-unlock.service 2>/dev/null || true
+    # 1. 停止并禁用 watchdog、warp-unlock 服务与 dnsmasq
+    systemctl stop warp-watchdog.timer warp-watchdog.service warp-unlock.service 2>/dev/null || true
+    systemctl disable warp-watchdog.timer warp-watchdog.service warp-unlock.service 2>/dev/null || true
     systemctl stop dnsmasq 2>/dev/null || true
 
     # 2. 停止 WireGuard warp0 接口
@@ -302,7 +304,10 @@ auto_clean_old_warp() {
     rm -f /etc/dnsmasq.d/warp_unlock.conf \
           /etc/dnsmasq.d/warp-google.conf \
           /usr/local/bin/warp-route-apply.sh \
+          /usr/local/bin/warp-watchdog.sh \
           /etc/systemd/system/warp-unlock.service \
+          /etc/systemd/system/warp-watchdog.service \
+          /etc/systemd/system/warp-watchdog.timer \
           /etc/wireguard/warp0.conf \
           /etc/wireguard/warp-account.conf 2>/dev/null || true
 
@@ -482,10 +487,40 @@ check_native_songzhong() {
 # ---------------------------------------------------------
 # 安装核心依赖并校验底层内核能力
 # ---------------------------------------------------------
+detect_dnsmasq_bind_line() {
+    local bind_line="bind-interfaces"
+    if grep -Eq '^[[:space:]]*bind-dynamic' /etc/dnsmasq.conf 2>/dev/null; then
+        echo "# bind-dynamic detected in /etc/dnsmasq.conf"
+        return 0
+    fi
+    for _cf in /etc/dnsmasq.d/*.conf; do
+        [ -f "$_cf" ] || continue
+        [ "$_cf" = "/etc/dnsmasq.d/warp_unlock.conf" ] && continue
+        if grep -Eq '^[[:space:]]*bind-dynamic' "$_cf" 2>/dev/null; then
+            echo "# bind-dynamic detected in ${_cf}"
+            return 0
+        fi
+    done
+    echo "$bind_line"
+}
+
 install_dependencies() {
     echo -e "\n${CYAN}[1/4] 正在检查并安装必要底层网络组件...${NC}"
     local PKG_LOG
     PKG_LOG=$(mktemp /tmp/warp-pkg.XXXXXX 2>/dev/null || echo "/tmp/warp-pkg.log")
+
+    # 预先写入最小回环保护配置，防止刚装完 dnsmasq 时在 0.0.0.0:53 暴露或被 systemd-resolved 抢占报错
+    if [ ! -f /etc/dnsmasq.d/warp_unlock.conf ]; then
+        mkdir -p /etc/dnsmasq.d
+        local PRE_BIND
+        PRE_BIND=$(detect_dnsmasq_bind_line)
+        cat > /etc/dnsmasq.d/warp_unlock.conf << EOF
+listen-address=127.0.0.1
+interface=lo
+no-dhcp-interface=lo
+${PRE_BIND}
+EOF
+    fi
 
     if command -v apt-get &>/dev/null; then
         export DEBIAN_FRONTEND=noninteractive
@@ -499,15 +534,40 @@ install_dependencies() {
                 return 1
             fi
         fi
-        if ! apt-get install -y wireguard-tools ipset dnsmasq curl iptables iproute2 jq e2fsprogs ca-certificates procps >>"$PKG_LOG" 2>&1; then
-            echo -e "${RED}[错误] apt-get install 安装核心依赖失败！日志片段：${NC}"
-            tail -n 20 "$PKG_LOG"
-            rm -f "$PKG_LOG"
-            return 1
+
+        # 在 Debian/Ubuntu 安装阶段暂时阻止 postinst 自动拉起 dnsmasq（避免与 systemd-resolved 抢占 53 端口导致安装退出 100）
+        local CREATED_POLICY_RC=0
+        if [ ! -e /usr/sbin/policy-rc.d ]; then
+            cat > /usr/sbin/policy-rc.d << 'EOF'
+#!/bin/sh
+exit 101
+EOF
+            chmod +x /usr/sbin/policy-rc.d
+            CREATED_POLICY_RC=1
+        fi
+
+        local APT_RC=0
+        apt-get install -y wireguard-tools ipset dnsmasq curl iptables iproute2 jq e2fsprogs ca-certificates procps util-linux >>"$PKG_LOG" 2>&1 || APT_RC=$?
+
+        if [ "$CREATED_POLICY_RC" -eq 1 ]; then
+            rm -f /usr/sbin/policy-rc.d
+        fi
+
+        if [ "$APT_RC" -ne 0 ]; then
+            if command -v dnsmasq &>/dev/null; then
+                systemctl stop dnsmasq 2>/dev/null || true
+                dpkg --configure -a >>"$PKG_LOG" 2>&1 || true
+            fi
+            if ! dpkg -s wireguard-tools ipset dnsmasq curl iptables iproute2 jq >/dev/null 2>&1; then
+                echo -e "${RED}[错误] apt-get install 安装核心依赖失败！日志片段：${NC}"
+                tail -n 20 "$PKG_LOG"
+                rm -f "$PKG_LOG"
+                return 1
+            fi
         fi
     elif command -v dnf &>/dev/null; then
         dnf install -y epel-release >>"$PKG_LOG" 2>&1 || true
-        if ! dnf install -y wireguard-tools ipset dnsmasq curl iptables iproute jq e2fsprogs ca-certificates procps-ng >>"$PKG_LOG" 2>&1; then
+        if ! dnf install -y wireguard-tools ipset dnsmasq curl iptables iproute jq e2fsprogs ca-certificates procps-ng util-linux >>"$PKG_LOG" 2>&1; then
             echo -e "${RED}[错误] dnf install 安装核心依赖失败！日志片段：${NC}"
             tail -n 20 "$PKG_LOG"
             rm -f "$PKG_LOG"
@@ -515,7 +575,7 @@ install_dependencies() {
         fi
     elif command -v yum &>/dev/null; then
         yum install -y epel-release >>"$PKG_LOG" 2>&1 || true
-        if ! yum install -y wireguard-tools ipset dnsmasq curl iptables iproute jq e2fsprogs ca-certificates procps-ng >>"$PKG_LOG" 2>&1; then
+        if ! yum install -y wireguard-tools ipset dnsmasq curl iptables iproute jq e2fsprogs ca-certificates procps-ng util-linux >>"$PKG_LOG" 2>&1; then
             echo -e "${RED}[错误] yum install 安装核心依赖失败！日志片段：${NC}"
             tail -n 20 "$PKG_LOG"
             rm -f "$PKG_LOG"
@@ -556,12 +616,14 @@ install_dependencies() {
 # ---------------------------------------------------------
 # Cloudflare WARP API 注册与凭证严格校验 (供首次安装与原子换新共用)
 # 参数: $1 = Endpoint
-# 输出全局: REG_DEV_ID, REG_TOKEN, REG_PRIVKEY, REG_IPV4, REG_IPV6, REG_PEER_PUBKEY, REG_ENDPOINT
+# 输出全局: REG_DEV_ID, REG_TOKEN, REG_PRIVKEY, REG_IPV4, REG_IPV6, REG_PEER_PUBKEY, REG_ENDPOINT, REG_API_VER, REG_CLIENT_ID
 # 返回值: 0 成功; 1 失败; 2 HTTP 429 限流
 # ---------------------------------------------------------
 register_warp_device() {
     local TARGET_EP="${1:-${WARP_ENDPOINTS[0]}}"
     REG_ENDPOINT="$TARGET_EP"
+    REG_API_VER=""
+    REG_CLIENT_ID=""
 
     REG_PRIVKEY=$(wg genkey 2>/dev/null)
     local PUBKEY
@@ -616,11 +678,13 @@ register_warp_device() {
     fi
 
     # 严格使用 jq 校验字段完整性（绝不使用假默认值掩盖错误）
+    REG_API_VER="$API_VER"
     REG_DEV_ID=$(jq -r '.id // empty' <<< "$RESPONSE" 2>/dev/null)
     REG_TOKEN=$(jq -r '.token // empty' <<< "$RESPONSE" 2>/dev/null)
     REG_IPV4=$(jq -r '.config.interface.addresses.v4 // empty' <<< "$RESPONSE" 2>/dev/null)
     REG_IPV6=$(jq -r '.config.interface.addresses.v6 // empty' <<< "$RESPONSE" 2>/dev/null)
     REG_PEER_PUBKEY=$(jq -r '.config.peers[0].public_key // empty' <<< "$RESPONSE" 2>/dev/null)
+    REG_CLIENT_ID=$(jq -r '.config.client_id // empty' <<< "$RESPONSE" 2>/dev/null)
 
     [ -z "$REG_IPV4" ] && REG_IPV4="172.16.0.2"
 
@@ -658,6 +722,8 @@ write_warp_configs() {
         cat > /etc/wireguard/warp-account.conf << EOF
 DEV_ID=$REG_DEV_ID
 TOKEN=$REG_TOKEN
+API_VER=${REG_API_VER:-v0a2158}
+CLIENT_ID=${REG_CLIENT_ID:-}
 EOF
 
         # 关键修复:
@@ -737,10 +803,15 @@ setup_dnsmasq_rules() {
     ipset create warp_unlock hash:net timeout 86400 -exist
     ipset create warp_unlock6 hash:net family inet6 timeout 86400 -exist
 
+    local BIND_LINE
+    BIND_LINE=$(detect_dnsmasq_bind_line)
+
     cat > /etc/dnsmasq.d/warp_unlock.conf << EOF
 # 安全加固：仅监听本机回环地址，杜绝公网 Open DNS Resolver 放大攻击漏洞
 listen-address=${LISTEN_ADDRS}
-bind-interfaces
+interface=lo
+no-dhcp-interface=lo
+${BIND_LINE}
 ${DNSMASQ_USER_LINE}
 server=8.8.8.8
 server=1.1.1.1
@@ -748,15 +819,31 @@ cache-size=2000
 no-resolv
 clear-on-reload
 
-# ----------------- 1. Google 搜索与核心基础服务 -----------------
+# ----------------- 1. Google 完整顶级域与全系列核心基础服务 -----------------
+ipset=/google/warp_unlock,warp_unlock6
 ipset=/google.com/warp_unlock,warp_unlock6
 ipset=/google.co.jp/warp_unlock,warp_unlock6
 ipset=/google.com.hk/warp_unlock,warp_unlock6
 ipset=/google.com.tw/warp_unlock,warp_unlock6
 ipset=/google.cn/warp_unlock,warp_unlock6
+ipset=/google.com.sg/warp_unlock,warp_unlock6
+ipset=/google.co.kr/warp_unlock,warp_unlock6
+ipset=/google.co.uk/warp_unlock,warp_unlock6
+ipset=/google.de/warp_unlock,warp_unlock6
+ipset=/google.fr/warp_unlock,warp_unlock6
+ipset=/google.ca/warp_unlock,warp_unlock6
+ipset=/google.com.au/warp_unlock,warp_unlock6
+ipset=/google.com.br/warp_unlock,warp_unlock6
+ipset=/google.es/warp_unlock,warp_unlock6
+ipset=/google.it/warp_unlock,warp_unlock6
+ipset=/google.nl/warp_unlock,warp_unlock6
+ipset=/google.pl/warp_unlock,warp_unlock6
+ipset=/google.co.in/warp_unlock,warp_unlock6
 ipset=/googleapis.com/warp_unlock,warp_unlock6
+ipset=/googleapis.cn/warp_unlock,warp_unlock6
 ipset=/googleusercontent.com/warp_unlock,warp_unlock6
 ipset=/gstatic.com/warp_unlock,warp_unlock6
+ipset=/gstatic.cn/warp_unlock,warp_unlock6
 ipset=/1e100.net/warp_unlock,warp_unlock6
 ipset=/google-analytics.com/warp_unlock,warp_unlock6
 ipset=/googletagmanager.com/warp_unlock,warp_unlock6
@@ -766,24 +853,15 @@ ipset=/google.dev/warp_unlock,warp_unlock6
 ipset=/web.dev/warp_unlock,warp_unlock6
 ipset=/chrome.com/warp_unlock,warp_unlock6
 ipset=/withgoogle.com/warp_unlock,warp_unlock6
+ipset=/gmail.com/warp_unlock,warp_unlock6
+ipset=/recaptcha.net/warp_unlock,warp_unlock6
+ipset=/doubleclick.net/warp_unlock,warp_unlock6
+ipset=/googlesyndication.com/warp_unlock,warp_unlock6
+ipset=/googleadservices.com/warp_unlock,warp_unlock6
+ipset=/idx.dev/warp_unlock,warp_unlock6
+ipset=/cloudworkstations.dev/warp_unlock,warp_unlock6
 
-# ----------------- 2. YouTube 控制面与影音资源 -----------------
-ipset=/youtube.com/warp_unlock,warp_unlock6
-ipset=/youtu.be/warp_unlock,warp_unlock6
-ipset=/ytimg.com/warp_unlock,warp_unlock6
-ipset=/yt.be/warp_unlock,warp_unlock6
-ipset=/youtube-nocookie.com/warp_unlock,warp_unlock6
-
-# ----------------- 3. Google Play 商店 & 安卓生态核心 CDN -----------------
-ipset=/android.com/warp_unlock,warp_unlock6
-ipset=/googleplay.com/warp_unlock,warp_unlock6
-ipset=/gvt1.com/warp_unlock,warp_unlock6
-ipset=/gvt2.com/warp_unlock,warp_unlock6
-ipset=/gvt3.com/warp_unlock,warp_unlock6
-ipset=/ggpht.com/warp_unlock,warp_unlock6
-ipset=/app-measurement.com/warp_unlock,warp_unlock6
-
-# ----------------- 4. Google AI 全矩阵 (Gemini / Antigravity / AI Studio / Labs) -----------------
+# ----------------- 2. Google AI 全矩阵 (Gemini / Antigravity / AI Studio / Labs) -----------------
 ipset=/gemini.google.com/warp_unlock,warp_unlock6
 ipset=/antigravity.google/warp_unlock,warp_unlock6
 ipset=/aistudio.google.com/warp_unlock,warp_unlock6
@@ -798,6 +876,34 @@ ipset=/labs.google/warp_unlock,warp_unlock6
 ipset=/ai.google/warp_unlock,warp_unlock6
 ipset=/ai.google.dev/warp_unlock,warp_unlock6
 ipset=/jules.google/warp_unlock,warp_unlock6
+EOF
+
+    if [ "$UNLOCK_MODE" = "full" ] || [ "$UNLOCK_MODE" = "google" ]; then
+        cat >> /etc/dnsmasq.d/warp_unlock.conf << 'EOF'
+
+# ----------------- 3. YouTube 完整影音控制面与视频流 CDN (成对分流，杜绝跨 IP 403) -----------------
+ipset=/youtube.com/warp_unlock,warp_unlock6
+ipset=/youtu.be/warp_unlock,warp_unlock6
+ipset=/ytimg.com/warp_unlock,warp_unlock6
+ipset=/yt.be/warp_unlock,warp_unlock6
+ipset=/youtube-nocookie.com/warp_unlock,warp_unlock6
+ipset=/youtubekids.com/warp_unlock,warp_unlock6
+ipset=/youtubeeducation.com/warp_unlock,warp_unlock6
+ipset=/googlevideo.com/warp_unlock,warp_unlock6
+
+# ----------------- 4. Google Play 商店 & 安卓生态核心 CDN -----------------
+ipset=/android.com/warp_unlock,warp_unlock6
+ipset=/googleplay.com/warp_unlock,warp_unlock6
+ipset=/gvt1.com/warp_unlock,warp_unlock6
+ipset=/gvt2.com/warp_unlock,warp_unlock6
+ipset=/gvt3.com/warp_unlock,warp_unlock6
+ipset=/ggpht.com/warp_unlock,warp_unlock6
+ipset=/app-measurement.com/warp_unlock,warp_unlock6
+EOF
+    fi
+
+    if [ "$UNLOCK_MODE" = "full" ] || [ "$UNLOCK_MODE" = "lite" ]; then
+        cat >> /etc/dnsmasq.d/warp_unlock.conf << 'EOF'
 
 # ----------------- 5. OpenAI / ChatGPT & Claude 全系列 -----------------
 ipset=/openai.com/warp_unlock,warp_unlock6
@@ -810,13 +916,6 @@ ipset=/livekit.cloud/warp_unlock,warp_unlock6
 ipset=/claude.ai/warp_unlock,warp_unlock6
 ipset=/claude.com/warp_unlock,warp_unlock6
 ipset=/anthropic.com/warp_unlock,warp_unlock6
-EOF
-
-    if [ "$UNLOCK_MODE" = "full" ]; then
-        cat >> /etc/dnsmasq.d/warp_unlock.conf << 'EOF'
-
-# ----------------- 6. YouTube 视频流 CDN (full 模式启用) -----------------
-ipset=/googlevideo.com/warp_unlock,warp_unlock6
 EOF
     fi
 
@@ -898,11 +997,11 @@ sysctl -w net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1 || true
 sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
 
 # 1. 创建 ipset 集合 (必须早于或同步于 dnsmasq 刷新)
-ipset create warp_unlock hash:net timeout 86400 -exist
-ipset create warp_unlock6 hash:net family inet6 timeout 86400 -exist
+ipset create warp_unlock hash:net timeout 86400 -exist || { echo "[ERROR] ipset create warp_unlock failed" >&2; exit 1; }
+ipset create warp_unlock6 hash:net family inet6 timeout 86400 -exist 2>/dev/null || true
 
-# full 模式下预置 Google 核心骨干网段；lite 模式仅依赖域名嗅探以免拖入高带宽视频流
-if [ "$UNLOCK_MODE" = "full" ]; then
+# full / google 模式下预置 Google 核心骨干网段；lite 模式仅依赖域名嗅探以免拖入高带宽视频流
+if [ "$UNLOCK_MODE" = "full" ] || [ "$UNLOCK_MODE" = "google" ]; then
     for net in 142.250.0.0/15 172.217.0.0/16 216.58.192.0/19 173.194.0.0/16 74.125.0.0/16 64.233.160.0/19 66.102.0.0/20 66.249.64.0/19 108.177.0.0/17; do
         ipset add warp_unlock "$net" -exist 2>/dev/null || true
     done
@@ -914,7 +1013,7 @@ fi
 # 2. 清理并创建独立策略路由规则 (Table 51888，含 oif 规则以支持 --interface warp0 探测)
 while ip rule del fwmark "$WARP_MARK" lookup "$WARP_TABLE" 2>/dev/null; do :; done
 while ip rule del oif "$WARP_IFACE" lookup "$WARP_TABLE" 2>/dev/null; do :; done
-ip rule add fwmark "$WARP_MARK" lookup "$WARP_TABLE" priority 100
+ip rule add fwmark "$WARP_MARK" lookup "$WARP_TABLE" priority 100 || { echo "[ERROR] ip rule add fwmark failed" >&2; exit 1; }
 ip rule add oif "$WARP_IFACE" lookup "$WARP_TABLE" priority 101 2>/dev/null || true
 while ip -6 rule del fwmark "$WARP_MARK" lookup "$WARP_TABLE" 2>/dev/null; do :; done
 while ip -6 rule del oif "$WARP_IFACE" lookup "$WARP_TABLE" 2>/dev/null; do :; done
@@ -934,6 +1033,7 @@ WG_UP_ERR=$(wg-quick up "$WARP_IFACE" 2>&1) || {
 
 # 主动发包触发 WireGuard 握手并探测节点连通性
 PEER_KEY=$(wg show "$WARP_IFACE" peers 2>/dev/null | head -n 1)
+CUR_EP=$(sed -n 's/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*//p' /etc/wireguard/warp0.conf 2>/dev/null | head -n 1)
 HANDSHAKE_OK=0
 curl -4 -s --interface "$WARP_IFACE" --max-time 2 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1 || true
 for _s in $(seq 1 5); do
@@ -945,9 +1045,10 @@ for _s in $(seq 1 5); do
     sleep 1
 done
 
-# 若主接入点未握手，使用配置内真实 Peer 公钥平滑轮切备用接入点
+# 若当前接入点未握手，使用配置内真实 Peer 公钥遍历全部 6 个候选接入点
 if [ "$HANDSHAKE_OK" -eq 0 ] && [ -n "$PEER_KEY" ]; then
-    for ep in "162.159.193.10:2408" "162.159.192.1:500" "188.114.96.1:2408"; do
+    for ep in "162.159.192.1:2408" "162.159.193.10:2408" "162.159.192.1:500" "162.159.193.10:500" "188.114.96.1:2408" "188.114.97.1:2408"; do
+        [ "$ep" = "$CUR_EP" ] && continue
         wg set "$WARP_IFACE" peer "$PEER_KEY" endpoint "$ep" 2>/dev/null || true
         curl -4 -s --interface "$WARP_IFACE" --max-time 2 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1 || true
         for _s in $(seq 1 4); do
@@ -963,15 +1064,21 @@ if [ "$HANDSHAKE_OK" -eq 0 ] && [ -n "$PEER_KEY" ]; then
     done
 fi
 
-# 4. 确保 51888 路由表默认出口为 warp0
+# 4. 确保 51888 路由表默认出口为 warp0，并执行 IPv6 端到端活体探测
 ip route flush table "$WARP_TABLE" 2>/dev/null || true
-ip route replace default dev "$WARP_IFACE" table "$WARP_TABLE"
+ip route replace default dev "$WARP_IFACE" table "$WARP_TABLE" || { echo "[ERROR] ip route replace table $WARP_TABLE failed" >&2; exit 1; }
 
 IPV6_TUNNEL_OK=0
-if ip -6 addr show dev "$WARP_IFACE" 2>/dev/null | grep -q "inet6 "; then
-    ip -6 route flush table "$WARP_TABLE" 2>/dev/null || true
-    if ip -6 route replace default dev "$WARP_IFACE" table "$WARP_TABLE" 2>/dev/null; then
-        IPV6_TUNNEL_OK=1
+if ip -6 route show default 2>/dev/null | grep -q . && command -v ip6tables &>/dev/null && ip6tables -t nat -L >/dev/null 2>&1; then
+    if ip -6 addr show dev "$WARP_IFACE" 2>/dev/null | grep -q "inet6 "; then
+        ip -6 route flush table "$WARP_TABLE" 2>/dev/null || true
+        if ip -6 route replace default dev "$WARP_IFACE" table "$WARP_TABLE" 2>/dev/null; then
+            if curl -6 -s --interface "$WARP_IFACE" --max-time 3 "https://[2606:4700:4700::1111]/cdn-cgi/trace" 2>/dev/null | grep -q "^warp="; then
+                IPV6_TUNNEL_OK=1
+            else
+                ip -6 route flush table "$WARP_TABLE" 2>/dev/null || true
+            fi
+        fi
     fi
 fi
 
@@ -985,24 +1092,24 @@ iptables -t mangle -A "$WARP_MANGLE_CHAIN" -d 169.254.0.0/16 -j RETURN
 iptables -t mangle -A "$WARP_MANGLE_CHAIN" -m mark --mark "$WARP_WG_MARK" -j RETURN
 iptables -t mangle -A "$WARP_MANGLE_CHAIN" -p udp --dport 2408 -j RETURN
 iptables -t mangle -A "$WARP_MANGLE_CHAIN" -p udp --dport 500 -j RETURN
-iptables -t mangle -A "$WARP_MANGLE_CHAIN" -m set --match-set warp_unlock dst -j MARK --set-mark "$WARP_MARK"
+iptables -t mangle -A "$WARP_MANGLE_CHAIN" -m set --match-set warp_unlock dst -j MARK --set-mark "$WARP_MARK" || { echo "[ERROR] iptables mangle MARK failed" >&2; exit 1; }
 
 iptables -t mangle -C OUTPUT -j "$WARP_MANGLE_CHAIN" 2>/dev/null || iptables -t mangle -I OUTPUT 1 -j "$WARP_MANGLE_CHAIN"
 iptables -t mangle -C PREROUTING -j "$WARP_MANGLE_CHAIN" 2>/dev/null || iptables -t mangle -I PREROUTING 1 -j "$WARP_MANGLE_CHAIN"
 
-# IPv4 TCPMSS 钳制、NAT MASQUERADE 与 QUIC (UDP 443) 拦截
+# IPv4 TCPMSS 钳制、NAT MASQUERADE 与 QUIC (UDP 443) 置顶拦截
 iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -o "$WARP_IFACE" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
 iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -o "$WARP_IFACE" -j TCPMSS --clamp-mss-to-pmtu
 
 iptables -t nat -D POSTROUTING -o "$WARP_IFACE" -j MASQUERADE 2>/dev/null || true
-iptables -t nat -A POSTROUTING -o "$WARP_IFACE" -j MASQUERADE
+iptables -t nat -A POSTROUTING -o "$WARP_IFACE" -j MASQUERADE || { echo "[ERROR] iptables NAT MASQUERADE failed" >&2; exit 1; }
 
-iptables -t filter -D FORWARD -p udp --dport 443 -m set --match-set warp_unlock dst -j REJECT --reject-with icmp-port-unreachable 2>/dev/null || true
-iptables -t filter -A FORWARD -p udp --dport 443 -m set --match-set warp_unlock dst -j REJECT --reject-with icmp-port-unreachable
-iptables -t filter -D OUTPUT -p udp --dport 443 -m set --match-set warp_unlock dst -j REJECT --reject-with icmp-port-unreachable 2>/dev/null || true
-iptables -t filter -A OUTPUT -p udp --dport 443 -m set --match-set warp_unlock dst -j REJECT --reject-with icmp-port-unreachable
+while iptables -t filter -D FORWARD -p udp --dport 443 -m set --match-set warp_unlock dst -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do :; done
+iptables -t filter -I FORWARD 1 -p udp --dport 443 -m set --match-set warp_unlock dst -j REJECT --reject-with icmp-port-unreachable
+while iptables -t filter -D OUTPUT -p udp --dport 443 -m set --match-set warp_unlock dst -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do :; done
+iptables -t filter -I OUTPUT 1 -p udp --dport 443 -m set --match-set warp_unlock dst -j REJECT --reject-with icmp-port-unreachable
 
-# 6. 构建 IPv6 双栈分流或安全阻断防泄漏
+# 6. 构建 IPv6 双栈分流或置顶阻断防泄漏
 if command -v ip6tables &>/dev/null; then
     while ip6tables -t mangle -D OUTPUT -j "$WARP_MANGLE_CHAIN" 2>/dev/null; do :; done
     while ip6tables -t mangle -D PREROUTING -j "$WARP_MANGLE_CHAIN" 2>/dev/null; do :; done
@@ -1015,7 +1122,7 @@ if command -v ip6tables &>/dev/null; then
     while ip6tables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -o "$WARP_IFACE" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
     while ip6tables -t nat -D POSTROUTING -o "$WARP_IFACE" -j MASQUERADE 2>/dev/null; do :; done
 
-    if [ "$IPV6_TUNNEL_OK" -eq 1 ] && ip6tables -t nat -L >/dev/null 2>&1; then
+    if [ "$IPV6_TUNNEL_OK" -eq 1 ]; then
         ip6tables -t mangle -N "$WARP_MANGLE_CHAIN" 2>/dev/null || ip6tables -t mangle -F "$WARP_MANGLE_CHAIN"
         ip6tables -t mangle -A "$WARP_MANGLE_CHAIN" -d ::1/128 -j RETURN
         ip6tables -t mangle -A "$WARP_MANGLE_CHAIN" -d fc00::/7 -j RETURN
@@ -1029,30 +1136,35 @@ if command -v ip6tables &>/dev/null; then
         ip6tables -t mangle -I PREROUTING 1 -j "$WARP_MANGLE_CHAIN"
         ip6tables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -o "$WARP_IFACE" -j TCPMSS --clamp-mss-to-pmtu
         ip6tables -t nat -A POSTROUTING -o "$WARP_IFACE" -j MASQUERADE
-        ip6tables -t filter -A FORWARD -p udp --dport 443 -m set --match-set warp_unlock6 dst -j REJECT --reject-with icmp6-port-unreachable
-        ip6tables -t filter -A OUTPUT -p udp --dport 443 -m set --match-set warp_unlock6 dst -j REJECT --reject-with icmp6-port-unreachable
+        ip6tables -t filter -I FORWARD 1 -p udp --dport 443 -m set --match-set warp_unlock6 dst -j REJECT --reject-with icmp6-port-unreachable
+        ip6tables -t filter -I OUTPUT 1 -p udp --dport 443 -m set --match-set warp_unlock6 dst -j REJECT --reject-with icmp6-port-unreachable
     else
-        # 若宿主机内核不支持 ip6table_nat 或隧道无 IPv6，显式拒绝目标 IPv6 迫使客户端毫秒级回落 IPv4 走 WARP，杜绝原生 IPv6 泄漏
-        ip6tables -t filter -A FORWARD -m set --match-set warp_unlock6 dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true
-        ip6tables -t filter -A OUTPUT -m set --match-set warp_unlock6 dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true
+        # 若宿主机内核不支持 ip6table_nat 或隧道 IPv6 探测失败，置顶拒绝目标 IPv6 迫使客户端毫秒级回落 IPv4 走 WARP，杜绝原生 IPv6 泄漏
+        ip6tables -t filter -I FORWARD 1 -m set --match-set warp_unlock6 dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true
+        ip6tables -t filter -I OUTPUT 1 -m set --match-set warp_unlock6 dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true
     fi
 fi
 
-# 7. 安全透明接管本机直连 53 端口 DNS 请求（兼容代理核心内置 8.8.8.8，开机会早于 dnsmasq 执行故按配置探测 UID）
-DNSMASQ_UID=$(ps -eo uid=,comm= 2>/dev/null | awk '$2=="dnsmasq"{print $1; exit}')
+# 7. 安全透明接管本机直连 53 端口 DNS 请求（避免全局 ps 匹配容器进程，同时兼容拦截缓存的 127.0.0.53）
+DNSMASQ_UID=""
+DNSMASQ_CFG_USER=$(awk -F= '/^[[:space:]]*user=/{print $2; exit}' /etc/dnsmasq.d/warp_unlock.conf 2>/dev/null)
+if [ -n "$DNSMASQ_CFG_USER" ]; then
+    DNSMASQ_UID=$(id -u "$DNSMASQ_CFG_USER" 2>/dev/null || true)
+fi
 if [ -z "$DNSMASQ_UID" ]; then
-    DNSMASQ_CFG_USER=$(awk -F= '/^[[:space:]]*user=/{print $2; exit}' /etc/dnsmasq.d/warp_unlock.conf 2>/dev/null)
-    if [ -n "$DNSMASQ_CFG_USER" ]; then
-        DNSMASQ_UID=$(id -u "$DNSMASQ_CFG_USER" 2>/dev/null || true)
-    elif id -u dnsmasq &>/dev/null; then
-        DNSMASQ_UID=$(id -u dnsmasq 2>/dev/null || true)
+    DM_MAIN_PID=$(systemctl show -p MainPID --value dnsmasq 2>/dev/null || true)
+    if [[ "$DM_MAIN_PID" =~ ^[0-9]+$ ]] && [ "$DM_MAIN_PID" -gt 1 ] && [ -r "/proc/${DM_MAIN_PID}/status" ]; then
+        DNSMASQ_UID=$(awk '/^Uid:/{print $3; exit}' "/proc/${DM_MAIN_PID}/status" 2>/dev/null || true)
     fi
+fi
+if [ -z "$DNSMASQ_UID" ] && id -u dnsmasq &>/dev/null; then
+    DNSMASQ_UID=$(id -u dnsmasq 2>/dev/null || true)
 fi
 
 if [[ "$DNSMASQ_UID" =~ ^[0-9]+$ ]] && [ "$DNSMASQ_UID" -gt 0 ]; then
     iptables -t nat -N "$WARP_DNS_CHAIN" 2>/dev/null || iptables -t nat -F "$WARP_DNS_CHAIN"
     if iptables -t nat -A "$WARP_DNS_CHAIN" -m owner --uid-owner "$DNSMASQ_UID" -j RETURN 2>/dev/null; then
-        iptables -t nat -A "$WARP_DNS_CHAIN" -d 127.0.0.0/8 -j RETURN
+        iptables -t nat -A "$WARP_DNS_CHAIN" -d 127.0.0.1/32 -j RETURN
         iptables -t nat -A "$WARP_DNS_CHAIN" -m mark --mark "$WARP_WG_MARK" -j RETURN
         iptables -t nat -A "$WARP_DNS_CHAIN" -p udp --dport 53 -j REDIRECT --to-ports 53
         iptables -t nat -A "$WARP_DNS_CHAIN" -p tcp --dport 53 -j REDIRECT --to-ports 53
@@ -1077,9 +1189,14 @@ if [[ "$DNSMASQ_UID" =~ ^[0-9]+$ ]] && [ "$DNSMASQ_UID" -gt 0 ]; then
     fi
 fi
 
-# 若 dnsmasq 已在运行，刷新缓存确保最新 ipset 同步
+# 若 dnsmasq 已在运行，优先向其主进程发送 SIGHUP 热重载缓存，避免 53 端口短暂中断
 if systemctl is-active --quiet dnsmasq 2>/dev/null; then
-    systemctl restart dnsmasq 2>/dev/null || true
+    DM_MAIN_PID=$(systemctl show -p MainPID --value dnsmasq 2>/dev/null || true)
+    if [[ "$DM_MAIN_PID" =~ ^[0-9]+$ ]] && [ "$DM_MAIN_PID" -gt 1 ]; then
+        kill -HUP "$DM_MAIN_PID" 2>/dev/null || systemctl reload-or-restart dnsmasq 2>/dev/null || true
+    else
+        systemctl reload-or-restart dnsmasq 2>/dev/null || true
+    fi
 fi
 EOF
     chmod +x /usr/local/bin/warp-route-apply.sh
@@ -1105,9 +1222,94 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 EOF
+
+    # 生成自愈守护脚本与 systemd timer（应对防火墙重载或节点抖动）
+    cat > /usr/local/bin/warp-watchdog.sh << 'EOF'
+#!/bin/bash
+[ -f /etc/wireguard/warp0.conf ] || exit 0
+
+LOCK_FILE="/run/warp-unlock.lock"
+[ -w /run ] || LOCK_FILE="/tmp/warp-unlock.lock"
+if command -v flock &>/dev/null; then
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || exit 0
+fi
+
+WARP_IFACE="warp0"
+WARP_TABLE="51888"
+WARP_MANGLE_CHAIN="WARP_UNLOCK"
+
+if ! systemctl is-active --quiet dnsmasq 2>/dev/null; then
+    systemctl restart dnsmasq 2>/dev/null || true
+fi
+
+if ! ip link show "$WARP_IFACE" &>/dev/null || \
+   ! ip rule show 2>/dev/null | grep -q "lookup ${WARP_TABLE}" || \
+   ! iptables -t mangle -C OUTPUT -j "$WARP_MANGLE_CHAIN" 2>/dev/null; then
+    /usr/local/bin/warp-route-apply.sh >/dev/null 2>&1 || true
+    exit 0
+fi
+
+probe_warp() {
+    curl -4 -s --interface "$WARP_IFACE" --max-time 4 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | grep -q "^warp=" && return 0
+    curl -4 -s --interface "$WARP_IFACE" --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q "^warp=" && return 0
+    return 1
+}
+
+if probe_warp; then
+    exit 0
+fi
+
+sleep 2
+if probe_warp; then
+    exit 0
+fi
+
+PEER_KEY=$(wg show "$WARP_IFACE" peers 2>/dev/null | head -n 1)
+CUR_EP=$(sed -n 's/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*//p' /etc/wireguard/warp0.conf 2>/dev/null | head -n 1)
+if [ -n "$PEER_KEY" ]; then
+    for ep in "162.159.192.1:2408" "162.159.193.10:2408" "162.159.192.1:500" "162.159.193.10:500" "188.114.96.1:2408" "188.114.97.1:2408"; do
+        [ "$ep" = "$CUR_EP" ] && continue
+        wg set "$WARP_IFACE" peer "$PEER_KEY" endpoint "$ep" 2>/dev/null || true
+        if probe_warp; then
+            sed -i "s|Endpoint = .*|Endpoint = $ep|" /etc/wireguard/warp0.conf
+            chmod 600 /etc/wireguard/warp0.conf 2>/dev/null || true
+            exit 0
+        fi
+    done
+fi
+
+/usr/local/bin/warp-route-apply.sh >/dev/null 2>&1 || true
+EOF
+    chmod +x /usr/local/bin/warp-watchdog.sh
+
+    cat > /etc/systemd/system/warp-watchdog.service << 'EOF'
+[Unit]
+Description=WARP Unlock Self-Healing Watchdog
+After=warp-unlock.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/warp-watchdog.sh
+EOF
+
+    cat > /etc/systemd/system/warp-watchdog.timer << 'EOF'
+[Unit]
+Description=Run WARP Unlock Watchdog Periodically
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=3min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+EOF
+
     systemctl daemon-reload
     systemctl enable warp-unlock.service >/dev/null 2>&1
-    echo -e "${GREEN}✓ 双栈策略路由与开机守护配置完成 (Table: ${WARP_TABLE}, FwMark: ${WARP_MARK})${NC}"
+    systemctl enable --now warp-watchdog.timer >/dev/null 2>&1 || true
+    echo -e "${GREEN}✓ 双栈策略路由与自愈守护配置完成 (Table: ${WARP_TABLE}, FwMark: ${WARP_MARK}, Watchdog: 3min)${NC}"
     return 0
 }
 
@@ -1137,10 +1339,13 @@ refresh_warp_ip() {
     fi
 
     # 保存旧设备信息用于后续注销
-    local OLD_ID="" OLD_TOKEN=""
+    local OLD_ID="" OLD_TOKEN="" OLD_API_VER="v0a2158"
     if [ -f /etc/wireguard/warp-account.conf ]; then
         OLD_ID=$(awk -F= '/^DEV_ID=/{print $2}' /etc/wireguard/warp-account.conf 2>/dev/null)
         OLD_TOKEN=$(awk -F= '/^TOKEN=/{print $2}' /etc/wireguard/warp-account.conf 2>/dev/null)
+        local SAVED_VER
+        SAVED_VER=$(awk -F= '/^API_VER=/{print $2}' /etc/wireguard/warp-account.conf 2>/dev/null)
+        [ -n "$SAVED_VER" ] && OLD_API_VER="$SAVED_VER"
     fi
 
     # 步骤 2: 安全停用当前隧道并写入新凭证
@@ -1148,7 +1353,7 @@ refresh_warp_ip() {
     if [ -n "$OLD_ID" ] && [ -n "$OLD_TOKEN" ]; then
         echo -e "${YELLOW}正在向 Cloudflare 注销旧设备 (${OLD_ID:0:8}...) 释放旧绑定...${NC}"
         curl -4 -s -m 4 -X DELETE -H "Authorization: Bearer $OLD_TOKEN" \
-            "https://api.cloudflareclient.com/v0a2158/reg/$OLD_ID" >/dev/null 2>&1 || true
+            "https://api.cloudflareclient.com/${OLD_API_VER}/reg/$OLD_ID" >/dev/null 2>&1 || true
     fi
 
     write_warp_configs
@@ -1233,10 +1438,15 @@ ensure_clean_warp_region() {
         GOOGLE_LOC=$(parse_google_geo "$GOOGLE_PAGE")
         [ -z "$GOOGLE_LOC" ] && GOOGLE_LOC=$(parse_google_geo_alt "$GOOGLE_PAGE")
 
-        echo -e "[探测] 出口 IP: ${CYAN}${WARP_IP:-未知}${NC} | CF 地区: [${CF_LOC:-未知}] | YT 地区: [${CUR_REGION:-未知}] | Google 定位: [${GOOGLE_LOC:-未知}]"
+        local CF_LOC6=""
+        if ip -6 route show table "$WARP_TABLE" 2>/dev/null | grep -q "dev $WARP_IFACE"; then
+            CF_LOC6=$(curl -6 -s --interface "$WARP_IFACE" --max-time 4 "https://[2606:4700:4700::1111]/cdn-cgi/trace" 2>/dev/null | grep "^loc=" | cut -d= -f2)
+        fi
+
+        echo -e "[探测] 出口 IP: ${CYAN}${WARP_IP:-未知}${NC} | CF v4/v6: [${CF_LOC:-未知}/${CF_LOC6:--}] | YT 地区: [${CUR_REGION:-未知}] | Google 定位: [${GOOGLE_LOC:-未知}]"
 
         local IS_RESTRICTED=0
-        if [ -z "$WARP_IP" ] || is_restricted_country_code "$CF_LOC" || is_restricted_country_code "$CUR_REGION" || is_restricted_country_code "$GOOGLE_LOC"; then
+        if [ -z "$WARP_IP" ] || is_restricted_country_code "$CF_LOC" || is_restricted_country_code "$CF_LOC6" || is_restricted_country_code "$CUR_REGION" || is_restricted_country_code "$GOOGLE_LOC"; then
             IS_RESTRICTED=1
         fi
 
@@ -1309,15 +1519,17 @@ test_unlock_status() {
         echo -e "${YELLOW}[警告] dnsmasq 服务未处于 active 状态，动态域名分流可能未生效！${NC}"
     fi
 
-    # 验证 YouTube (真实链路)
-    local YT_RES YT_CODE YT_REG
-    YT_RES=$(curl -sSL -4 --max-time 8 -w "\n__HTTP_CODE__:%{http_code}" \
-        -H "Accept-Language: en" \
-        -b "YSC=BiCUU3-5Gdk; CONSENT=YES+cb.20220301-11-p0.en+FX+700; GPS=1; VISITOR_INFO1_LIVE=4VwPMkB7W5A; PREF=tz=Asia.Shanghai" \
-        "https://www.youtube.com/premium" 2>/dev/null)
-    YT_CODE=$(echo "$YT_RES" | awk -F: '/^__HTTP_CODE__:/{print $2}' | tail -n 1)
-    YT_RES=$(echo "$YT_RES" | sed '/^__HTTP_CODE__:/d')
-    YT_REG=$(parse_yt_region "$YT_RES")
+    # 验证 YouTube (full / google 模式验证；lite 模式未接管 YouTube 以防视频流 403)
+    local YT_RES="" YT_CODE="" YT_REG=""
+    if [ "$UNLOCK_MODE" != "lite" ]; then
+        YT_RES=$(curl -sSL -4 --max-time 8 -w "\n__HTTP_CODE__:%{http_code}" \
+            -H "Accept-Language: en" \
+            -b "YSC=BiCUU3-5Gdk; CONSENT=YES+cb.20220301-11-p0.en+FX+700; GPS=1; VISITOR_INFO1_LIVE=4VwPMkB7W5A; PREF=tz=Asia.Shanghai" \
+            "https://www.youtube.com/premium" 2>/dev/null)
+        YT_CODE=$(echo "$YT_RES" | awk -F: '/^__HTTP_CODE__:/{print $2}' | tail -n 1)
+        YT_RES=$(echo "$YT_RES" | sed '/^__HTTP_CODE__:/d')
+        YT_REG=$(parse_yt_region "$YT_RES")
+    fi
 
     # 验证 Google 搜索 (真实链路)
     local GOOGLE_RAW GOOGLE_CODE GOOGLE_BODY GOOGLE_GEO
@@ -1344,11 +1556,13 @@ test_unlock_status() {
         fi
     fi
 
-    # 验证 OpenAI / ChatGPT (真实链路, 使用 GET 避免 HEAD 405 误报，严格区分 403 WAF 拦截)
-    local CHATGPT_CODE
-    CHATGPT_CODE=$(curl -s -4 -o /dev/null -w "%{http_code}" -L --max-time 8 \
-        -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
-        "https://chatgpt.com" 2>/dev/null)
+    # 验证 OpenAI / ChatGPT (full / lite 模式验证；google 模式仅接管谷歌系)
+    local CHATGPT_CODE=""
+    if [ "$UNLOCK_MODE" != "google" ]; then
+        CHATGPT_CODE=$(curl -s -4 -o /dev/null -w "%{http_code}" -L --max-time 8 \
+            -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+            "https://chatgpt.com" 2>/dev/null)
+    fi
 
     # 验证防火墙规则命中数 (证明确实走了 warp_unlock 分流链)
     local MANGLE_PKTS
@@ -1387,7 +1601,9 @@ test_unlock_status() {
     echo -e "              真实链路解锁与防泄漏验收报告              "
     echo "========================================================"
 
-    if [ -z "$YT_RES" ] || [ "${YT_CODE:-000}" = "000" ]; then
+    if [ "$UNLOCK_MODE" = "lite" ]; then
+        echo -e "YouTube Premium 解锁:  ${CYAN}ℹ lite 模式未接管 YouTube 影音，保持原生直连以避免视频流 403${NC}"
+    elif [ -z "$YT_RES" ] || [ "${YT_CODE:-000}" = "000" ]; then
         echo -e "YouTube Premium 解锁:  ${RED}✗ 请求超时或连接失败 (HTTP ${YT_CODE:-000})${NC}"
         CRITICAL_FAIL=1
     elif echo "$YT_RES" | grep -q "www.google.cn" || [ "$YT_REG" = "CN" ]; then
@@ -1421,7 +1637,9 @@ test_unlock_status() {
         echo -e "Google Gemini AI:      ${RED}✗ 当前出口地区不支持或被拒 (HTTP ${GEMINI_CODE})${NC}"
     fi
 
-    if [[ "$CHATGPT_CODE" =~ ^(200|301|302|307|308)$ ]]; then
+    if [ "$UNLOCK_MODE" = "google" ]; then
+        echo -e "OpenAI / ChatGPT:      ${CYAN}ℹ google 纯谷歌模式未接管 ChatGPT，保持原生直连${NC}"
+    elif [[ "$CHATGPT_CODE" =~ ^(200|301|302|307|308)$ ]]; then
         echo -e "OpenAI / ChatGPT:      ${GREEN}✓ 正常连通 (HTTP ${CHATGPT_CODE})${NC}"
     elif [ "$CHATGPT_CODE" = "403" ]; then
         echo -e "OpenAI / ChatGPT:      ${YELLOW}⚠ 触发 Cloudflare WAF/IP 风控 (HTTP 403，建议菜单 5 换新 IP)${NC}"
@@ -1460,6 +1678,24 @@ export_proxy_config() {
         return 1
     fi
 
+    # 若 warp-account.conf 中保存了 client_id，则解码为 3 字节 reserved 字段以防风控丢包
+    local RESERVED_JSON="" RESERVED_LINE_SB="" RESERVED_LINE_XR=""
+    if [ -f /etc/wireguard/warp-account.conf ]; then
+        local CID BYTES
+        CID=$(awk -F= '/^CLIENT_ID=/{print $2}' /etc/wireguard/warp-account.conf 2>/dev/null)
+        if [ -n "$CID" ]; then
+            BYTES=$(printf '%s' "$CID" | base64 -d 2>/dev/null | od -An -v -tu1 2>/dev/null | tr -s ' \n' ',' | sed 's/^,//; s/,$//; s/,/, /g')
+            if [ -z "$BYTES" ] && command -v python3 &>/dev/null; then
+                BYTES=$(python3 -c "import base64,sys; print(', '.join(str(b) for b in base64.b64decode(sys.argv[1])))" "$CID" 2>/dev/null)
+            fi
+            [ -n "$BYTES" ] && RESERVED_JSON="[${BYTES}]"
+        fi
+    fi
+    if [ -n "$RESERVED_JSON" ]; then
+        RESERVED_LINE_SB=$(printf ',\n  "reserved": %s' "$RESERVED_JSON")
+        RESERVED_LINE_XR=$(printf ',\n    "reserved": %s' "$RESERVED_JSON")
+    fi
+
     echo -e "\n${CYAN}=== sing-box (1.10+) WireGuard Outbound 片段 ===${NC}"
     cat << EOF
 {
@@ -1470,7 +1706,7 @@ export_proxy_config() {
   "local_address": ["${V4}", "${V6}"],
   "private_key": "${PRIV}",
   "peer_public_key": "${PUB}",
-  "mtu": 1280
+  "mtu": 1280${RESERVED_LINE_SB}
 }
 EOF
 
@@ -1487,9 +1723,10 @@ EOF
       {
         "publicKey": "${PUB}",
         "endpoint": "${EP}",
+        "allowedIPs": ["0.0.0.0/0", "::/0"],
         "keepAlive": 10
       }
-    ]
+    ]${RESERVED_LINE_XR}
   }
 }
 EOF
@@ -1548,6 +1785,29 @@ smart_install_flow() {
     fi
 }
 
+with_warp_lock() {
+    local LOCK_FILE="/run/warp-unlock.lock"
+    [ -w /run ] || LOCK_FILE="/tmp/warp-unlock.lock"
+    if command -v flock &>/dev/null; then
+        exec 8>"$LOCK_FILE"
+        if ! flock -n 8; then
+            exec 8>&-
+            echo -e "${RED}[错误] 检测到另一个 WARP 管理或守护任务正在执行，请稍后再试！${NC}" >&2
+            return 1
+        fi
+    fi
+    "$@"
+    local rc=$?
+    exec 8>&- 2>/dev/null || true
+    return $rc
+}
+
+refresh_and_ensure_region() {
+    refresh_warp_ip || return $?
+    ensure_clean_warp_region || true
+    return 0
+}
+
 print_usage() {
     cat << 'EOF'
 用法: warp-google.sh [选项]
@@ -1556,7 +1816,10 @@ print_usage() {
 选项:
   -i, --install         智能检测送中并安装
   -f, --force           强制全新安装 / 修复 WARP 分流
-  -m, --mode <MODE>     设置分流模式: full (默认，含 YouTube 视频 CDN) | lite (仅控制面与 AI)
+  -m, --mode <MODE>     设置分流模式:
+                          full   (默认，谷歌全家桶 + YouTube + AI)
+                          google (仅谷歌全家桶 + YouTube + Google AI，非谷歌直连)
+                          lite   (谷歌搜索/AI + OpenAI/Claude，不含 YouTube)
   -c, --check           检测原生归属与当前 WARP 解锁状态
   -r, --refresh         原子化刷新 WARP 出口 IP（自动规避受限区）
   -e, --export-proxy    导出 sing-box / Xray 原生 WireGuard 出站 JSON
@@ -1579,8 +1842,8 @@ main() {
             -u|--uninstall) ACTION="uninstall"; shift ;;
             -e|--export-proxy) ACTION="export_proxy"; shift ;;
             -m|--mode)
-                if [ -z "${2:-}" ] || { [ "$2" != "full" ] && [ "$2" != "lite" ]; }; then
-                    echo -e "${RED}[错误] --mode 参数仅支持 full 或 lite！${NC}" >&2
+                if [ -z "${2:-}" ] || { [ "$2" != "full" ] && [ "$2" != "google" ] && [ "$2" != "lite" ]; }; then
+                    echo -e "${RED}[错误] --mode 参数仅支持 full、google 或 lite！${NC}" >&2
                     exit 1
                 fi
                 UNLOCK_MODE="$2"
@@ -1602,11 +1865,11 @@ main() {
 
     case "$ACTION" in
         smart_install)
-            smart_install_flow
+            with_warp_lock smart_install_flow
             exit $?
             ;;
         force_install)
-            run_full_install
+            with_warp_lock run_full_install
             exit $?
             ;;
         check)
@@ -1615,13 +1878,12 @@ main() {
             exit $?
             ;;
         refresh)
-            refresh_warp_ip || exit $?
-            ensure_clean_warp_region || true
+            with_warp_lock refresh_and_ensure_region || exit $?
             test_unlock_status
             exit $?
             ;;
         uninstall)
-            auto_clean_old_warp 1
+            with_warp_lock auto_clean_old_warp 1
             echo -e "${GREEN}✓ 已彻底卸载并恢复原生网络与 DNS 配置。${NC}"
             exit 0
             ;;
@@ -1636,9 +1898,9 @@ main() {
     echo "╔════════════════════════════════════════════════════════════╗"
     echo "║     VPS 系统级 WARP 智能动态解锁脚本 (安全加固双栈版)     ║"
     echo "║   • 回环隔离：Dnsmasq 仅监听 127.0.0.1，杜绝开放解析漏洞   ║"
-    echo "║   • 合规双栈：MTU=1280 + 独立路由表 51888 + 防环 + 防泄漏  ║"
-    echo "║   • 原子换新：先验新凭证再删旧设备，429 限流不毁现有隧道   ║"
-    echo "║   • 分级分流：支持 full 全量 / lite 控制面模式与代理导出   ║"
+    echo "║   • 合规双栈：MTU=1280 + 独立路由表 51888 + 活体防泄漏     ║"
+    echo "║   • 原子换新：先验新凭证再删旧设备，3 分钟守护自愈巡检     ║"
+    echo "║   • 三档分流：full 全量 / google 纯谷歌 / lite 轻量模式    ║"
     echo "╚════════════════════════════════════════════════════════════╝"
     echo -e "${NC}"
 
@@ -1647,38 +1909,43 @@ main() {
     echo "3. 测试当前解锁与归属状态"
     echo "4. 彻底卸载恢复原生网络与 DNS"
     echo "5. 智能刷新 WARP 出口 IP (原子换新，规避 CN/RU/HK 等受限区)"
-    echo "6. 强制安装轻量模式 (lite 仅控制面与 AI，视频流走原生)"
-    echo "7. 导出 sing-box / Xray 原生 WireGuard 出站配置"
+    echo "6. 强制安装轻量模式 (lite 搜索与 AI，不含 YouTube)"
+    echo "7. 强制安装纯谷歌模式 (google 仅接管谷歌全家桶+YouTube+Google AI)"
+    echo "8. 导出 sing-box / Xray 原生 WireGuard 出站配置"
     echo "0. 退出"
     echo ""
-    read -p "请输入选项 [0-7] (默认按回车直接智能运行 [1]): " choice
+    read -p "请输入选项 [0-8] (默认按回车直接智能运行 [1]): " choice
     choice=${choice:-1}
 
     case "$choice" in
         1)
-            smart_install_flow
+            with_warp_lock smart_install_flow
             ;;
         2)
             UNLOCK_MODE="full"
-            run_full_install
+            with_warp_lock run_full_install
             ;;
         3)
             check_native_songzhong || true
             test_unlock_status
             ;;
         4)
-            auto_clean_old_warp 1
+            with_warp_lock auto_clean_old_warp 1
             echo -e "${GREEN}✓ 已彻底卸载并恢复原生网络与 DNS 配置。${NC}"
             ;;
         5)
-            refresh_warp_ip && ensure_clean_warp_region || true
+            with_warp_lock refresh_and_ensure_region || true
             test_unlock_status
             ;;
         6)
             UNLOCK_MODE="lite"
-            run_full_install
+            with_warp_lock run_full_install
             ;;
         7)
+            UNLOCK_MODE="google"
+            with_warp_lock run_full_install
+            ;;
+        8)
             export_proxy_config
             ;;
         *)

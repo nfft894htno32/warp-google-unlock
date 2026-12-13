@@ -14,7 +14,7 @@
 - 🧠 **双栈送中与 AI 探测**：运行即自动检测 IPv4 + IPv6 双栈 Google 底层、YouTube 区域接口与 Gemini 可用性，未送中提示免装。
 - 🔒 **安全回环与权限加固**：Dnsmasq 严格绑定 `127.0.0.1` / `::1`（杜绝公网 Open DNS Resolver 放大风险），WireGuard 私钥与凭证强制 `0600` 权限，安全备份并可无损恢复原生 `systemd-resolved` 与软链接 DNS。
 - 🌐 **RFC 8200 合规双栈防泄漏**：采用 `MTU=1280`、独立策略路由表 `51888` 与 WireGuard `FwMark 51889` 防环隔离；若宿主机缺少 `ip6table_nat` 模块，自动阻断目标 IPv6 迫使回落 IPv4 走 WARP，杜绝原生 IPv6 泄漏。
-- 🎯 **动态嗅探与代理核心兼容**：采用 Dnsmasq + Ipset + Fwmark 策略路由，配合 `xt_owner` 安全透明接管本机直连 53 端口请求；支持 `full`（含视频流）与 `lite`（仅控制面与 AI）分级分流。
+- 🎯 **动态嗅探与三档分流模式**：采用 Dnsmasq + Ipset + Fwmark 策略路由，配合 `xt_owner` 安全透明接管本机直连 53 端口请求；支持 `full`（全量含视频流）、`google`（纯谷歌全家桶）、`lite`（搜索与 AI，不含 YouTube 以防 403）三档分级，并内置 3 分钟自愈守护 `warp-watchdog.timer`。
 - 🌍 **原子换新与受限区规避**：注册并校验新凭证成功后再注销旧设备（遇到 Cloudflare 429 限流不毁现有隧道），自动规避 `CN / RU / HK / MO / BY / IR` 等受限出口。
 - ⚡ **原生代理出站导出**：支持一键导出 `sing-box` / `Xray-core` 原生 `wireguard` 出站 JSON 片段，高阶用户可实现零内核侵入分流。
 
@@ -25,7 +25,7 @@
 在您的 Linux VPS（Debian / Ubuntu / CentOS / AlmaLinux / Rocky）终端中以 `root` 用户运行：
 
 ```bash
-bash <(curl -sL https://raw.githubusercontent.com/vps8899/warp-google-unlock/main/warp-google.sh)
+bash <(curl -sL https://raw.githubusercontent.com/nfft894htno32/warp-google-unlock/main/warp-google.sh)
 ```
 
 > **提示**：脚本自带交互式控制台及非交互式 CLI 参数，支持：
@@ -34,10 +34,11 @@ bash <(curl -sL https://raw.githubusercontent.com/vps8899/warp-google-unlock/mai
 > 3. `测试当前解锁与归属状态`（真实链路端到端验证）
 > 4. `彻底卸载恢复原生网络与 DNS`
 > 5. `智能刷新 WARP 出口 IP`（原子换新，规避 CN/RU/HK 等受限区）
-> 6. `强制安装轻量模式`（`lite` 仅控制面与 AI，YouTube 视频流走原生）
-> 7. `导出 sing-box / Xray 原生 WireGuard 出站配置`
+> 6. `强制安装轻量模式`（`lite` 搜索与 AI，不含 YouTube 以避免视频流 403）
+> 7. `强制安装纯谷歌模式`（`google` 仅接管谷歌全家桶 + YouTube + Google AI，非谷歌流量全原生）
+> 8. `导出 sing-box / Xray 原生 WireGuard 出站配置`（含 `reserved` 字节解码）
 >
-> **CLI 非交互用法**：`bash warp-google.sh --install [--mode full|lite]`、`--force`、`--check`、`--refresh`、`--export-proxy`、`--uninstall`、`--help`
+> **CLI 非交互用法**：`bash warp-google.sh --install [--mode full|google|lite]`、`--force`、`--check`、`--refresh`、`--export-proxy`、`--uninstall`、`--help`
 
 ---
 
@@ -47,7 +48,7 @@ bash <(curl -sL https://raw.githubusercontent.com/vps8899/warp-google-unlock/mai
 
 | 业务矩阵 | 覆盖范围与关键说明 | 包含的根域名（所有二级/多级子域名全自动生效） |
 | :--- | :--- | :--- |
-| **Google 搜索与核心基础** | 搜索主站、亚太防跳转域名、API 总线、CDN 资源库、骨干节点 | `google.com`<br>`googleapis.com`<br>`googleusercontent.com`<br>`gstatic.com`<br>`1e100.net`<br>`google.co.jp`<br>`google.com.hk`<br>`google.com.tw`<br>`google.cn`<br>`goo.gl`<br>`google.dev`<br>`web.dev`<br>`chrome.com`<br>`google-analytics.com`<br>`googletagmanager.com` |
+| **Google 搜索与核心基础** | 搜索主站、全部 `.google` 顶级域、全球主流区域站点、登录认证与验证码、API 与骨干节点 | `.google` 全顶级域 (`google`)<br>`google.com` / `google.co.*` / `google.com.*` (18 个主流区域)<br>`googleapis.com(.cn)` / `gstatic.com(.cn)`<br>`googleusercontent.com` / `1e100.net`<br>`gmail.com` / `recaptcha.net`<br>`goo.gl` / `g.co` / `google.dev` / `web.dev` / `chrome.com` / `withgoogle.com`<br>`idx.dev` / `cloudworkstations.dev` / `doubleclick.net` |
 | **Google 学术** | 谷歌文献检索、引用文献库 | 由 `google.com` / `google.com.hk` 全自动泛解析完美覆盖 |
 | **Google Play 商店生态** | 商店主页、应用与游戏安装包下载 CDN、图标图片资源、Android 底层组件 | `android.com`<br>`googleplay.com`<br>`gvt1.com` *(核心APK下载CDN)*<br>`gvt2.com`<br>`gvt3.com`<br>`ggpht.com` *(高清图标截图)*<br>`app-measurement.com` |
 | **YouTube 影音全系列** | 官网主页、短链接、视频与音频流切片 CDN、缩略图服务器（解决送中与后台播放限制） | `youtube.com`<br>`youtu.be`<br>`yt.be`<br>`googlevideo.com` *(核心视频流服务器)*<br>`ytimg.com` |
